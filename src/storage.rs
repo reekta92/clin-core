@@ -736,7 +736,9 @@ impl Storage {
 
     pub fn load_note_summary_from_entry(&self, entry: &NoteFileEntry) -> Result<NoteSummary> {
         let mut summary = self.load_note_summary(&entry.id)?;
-        summary.size_bytes = entry.stamp.len;
+        if !crate::notes::is_note(&entry.id) {
+            summary.size_bytes = entry.stamp.len;
+        }
         Ok(summary)
     }
     pub fn load_note_summary(&self, id: &str) -> Result<NoteSummary> {
@@ -799,7 +801,8 @@ impl Storage {
                 size_bytes: path.metadata().map(|m| m.len()).unwrap_or(0),
             })
         } else {
-            let content = documents::read_bounded_text(&path, 16 * 1024 * 1024)
+            let document = self.document_path(id)?;
+            let content = documents::read_bounded_text(&document, 16 * 1024 * 1024)
                 .with_context(|| format!("load_note_summary read failed for {}", path.display()))?;
             let (fm, plain_content) = frontmatter::parse(&content);
 
@@ -815,7 +818,7 @@ impl Storage {
             let updated_at = if let Some(ua) = fm.updated_at {
                 ua
             } else {
-                fs::metadata(&path)
+                fs::metadata(&document)
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -832,7 +835,7 @@ impl Storage {
                 tags: fm.tags,
                 pinned: fm.pinned,
                 links,
-                size_bytes: path.metadata().map(|m| m.len()).unwrap_or(0),
+                size_bytes: document.metadata().map(|m| m.len()).unwrap_or(0),
             })
         }
     }
