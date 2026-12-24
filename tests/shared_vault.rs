@@ -3,6 +3,40 @@ use clin_core::operation::{ErrorCode, error_code};
 use clin_core::storage::Storage;
 use std::fs;
 
+#[cfg(unix)]
+#[test]
+fn text_summaries_obey_document_boundaries() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir()?;
+    let profile = root.path().join("config.toml");
+    let config = ClinConfig::read_existing(&profile, true)?;
+    let vault = root.path().join("vault");
+    fs::create_dir_all(vault.join(".clin"))?;
+    let storage = Storage::open_existing(&config, &vault, &profile)?;
+    fs::write(vault.join("public.md"), "Public")?;
+    symlink("public.md", vault.join("alias.md"))?;
+    assert_eq!(storage.load_note_summary("alias.md")?.title, "alias");
+    assert_eq!(storage.load_note("alias.md")?.content, "Public");
+
+    for (id, target) in [
+        ("hidden.md", ".clin/private.md"),
+        ("outside.txt", "../other.txt"),
+        ("broken.md", "missing.md"),
+    ] {
+        if id != "broken.md" {
+            fs::write(
+                vault.join(target),
+                "---\ntitle: Secret\ntags: [private]\n---\n[[private]]",
+            )?;
+        }
+        symlink(target, vault.join(id))?;
+        assert!(storage.load_note(id).is_err());
+        assert!(storage.load_note_summary(id).is_err(), "{id}");
+    }
+    Ok(())
+}
+
 #[test]
 fn inspection_and_competing_clients() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
