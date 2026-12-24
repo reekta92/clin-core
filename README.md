@@ -19,11 +19,13 @@ Check scan completeness before treating a missing ID as a deletion.
   `Storage::initialize` with an explicit vault. Initialization can migrate data and recover drafts.
   The drawing validator must decode the legacy format; return false to leave unrecognized files untouched.
 - Keep the original `DocumentSnapshot` from load. Use `prepare_note_source` for managed
-  frontmatter then `save_prepared_note`, or `save_document` for an existing verbatim document.
+  frontmatter (or `NoteEdit::prepare` for a working header and body) then `save_prepared_note`,
+  or `save_document` for an existing verbatim document.
   On `StaleRevision`, keep the edit and reload before resolving the conflict. Do not retry
   partial publication blindly. Use `DraftWorker` lazily, flush before shutdown, and call
   `finish_draft` only after successful publication. See [interactive tests](tests/interactive.rs).
-- Keep watcher, catalog and search channels per vault. Drain notifications with `watcher::poll`;
+- Use `catalog::start` with `Startup::Blocking` or `Startup::Cached` for interactive loading.
+  Keep watcher, catalog and search channels per vault. Drain notifications with `watcher::poll`;
   invalidate previews immediately and reconcile on overflow. Apply current catalog generations
   with `catalog::apply_event`. On switch, drop the watcher, cancel outstanding searches by
   advancing their generation, flush drafts, call `catalog::shutdown` and drop the old channels.

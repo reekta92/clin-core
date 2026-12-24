@@ -1,4 +1,5 @@
 use clin_core::config::ClinConfig;
+use clin_core::notes::NoteEdit;
 use clin_core::paths::AppPaths;
 use clin_core::storage::{Storage, documents::DocumentSnapshot, drafts::DraftWorker};
 use std::fs;
@@ -41,7 +42,23 @@ fn profiles_and_recovery_stay_scoped_even_with_matching_note_ids() -> anyhow::Re
     let worker = DraftWorker::spawn(reopened.clone())?;
     worker.submit(baseline.clone(), "next".into())?;
     worker.flush()?;
-    let saved = reopened.save_prepared_note(&baseline, "Renamed title", "next")?;
+    let mut edit = NoteEdit {
+        baseline: &baseline,
+        title: "Renamed title".into(),
+        loaded_title: Some("same"),
+        yaml: Some("custom: [".into()),
+        body: "next".into(),
+        property_pending: false,
+    };
+    assert!(edit.prepare(&reopened, 123).is_err());
+    edit.yaml = Some("custom: true\n".into());
+    edit.property_pending = true;
+    assert!(edit.prepare(&reopened, 123).is_err());
+    edit.property_pending = false;
+    let prepared = edit.prepare(&reopened, 123)?;
+    let saved = reopened.save_prepared_note(&baseline, &edit.title, &prepared)?;
+    assert_eq!(reopened.load_document("same.md")?.source(), prepared);
+    assert!(saved.source().contains("custom: true"));
     reopened.finish_draft(Some(&worker), &saved)?;
     assert!(!reopened.pending_document_recovery()?);
     assert_eq!(saved.id(), "same.md");

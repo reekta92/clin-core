@@ -5,6 +5,56 @@ use crate::storage::{Storage, documents::DocumentSnapshot};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::path::Path;
+
+/// One editor snapshot. View state and incomplete field contents stay with the host.
+pub struct NoteEdit<'a> {
+    pub baseline: &'a DocumentSnapshot,
+    pub title: std::borrow::Cow<'a, str>,
+    pub loaded_title: Option<&'a str>,
+    pub yaml: Option<String>,
+    pub body: std::sync::Arc<str>,
+    pub property_pending: bool,
+}
+
+impl NoteEdit<'_> {
+    pub fn working_source(&self) -> Result<String> {
+        use crate::frontmatter::properties::{PropertyFrame, parse_mapping};
+        let frame = PropertyFrame::parse(self.baseline.source())?;
+        anyhow::ensure!(!self.property_pending, "Unfinished property edit");
+        let yaml = if let Some(yaml) = self.yaml.as_deref() {
+            parse_mapping(yaml).context("Invalid frontmatter; repair it before saving")?;
+            yaml
+        } else {
+            frame.yaml()
+        };
+        Ok(frame.with_yaml_and_body(yaml, &self.body))
+    }
+
+    /// Apply the same managed-property policy for autosave and recoverable drafts.
+    pub fn prepare(&self, storage: &Storage, updated_at: u64) -> Result<String> {
+        let source = self.working_source()?;
+        let title_changed = self.loaded_title.map_or_else(
+            || {
+                self.title
+                    != crate::frontmatter::parse(self.baseline.source())
+                        .0
+                        .title
+                        .unwrap_or_default()
+            },
+            |old| self.title != old,
+        );
+        storage.prepare_note_source(
+            self.baseline.id(),
+            Some(self.baseline),
+            &source,
+            &self.title,
+            title_changed,
+            None,
+            updated_at,
+        )
+    }
+}
+
 #[derive(Serialize)]
 pub struct NoteInfo {
     pub path: String,

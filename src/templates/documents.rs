@@ -116,6 +116,27 @@ impl Storage {
         self.template_snapshot(&path, read_bounded_text(&path, MAX_SOURCE_BYTES)?)
     }
 
+    /// Keep exact no-op bytes and never rename a folder config from its contents.
+    pub fn save_template_edit(
+        &self,
+        path: &Path,
+        original: String,
+        body: &str,
+    ) -> Result<DocumentSnapshot> {
+        let baseline = self.template_snapshot(path, original)?;
+        let unchanged = baseline.source().replace("\r\n", "\n") == body;
+        let content = if unchanged { baseline.source() } else { body };
+        let destination = if super::is_folder_template_config(path) || unchanged {
+            path.to_owned()
+        } else {
+            toml::from_str::<super::Template>(content).map_or_else(
+                |_| path.to_owned(),
+                |template| self.template_path(&template.name),
+            )
+        };
+        self.save_template_document_to(&baseline, content, &destination)
+    }
+
     pub fn save_template_document_to(
         &self,
         baseline: &DocumentSnapshot,

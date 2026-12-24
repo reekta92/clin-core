@@ -45,7 +45,7 @@ impl SearchWorker {
         storage: Storage,
         pool: Arc<rayon::ThreadPool>,
         generation: Arc<AtomicU64>,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let (req_tx, req_rx) = sync_channel::<SearchRequest>(1);
         let (event_tx, event_rx) = sync_channel::<SearchEvent>(2);
         let worker_gen = generation;
@@ -60,10 +60,9 @@ impl SearchWorker {
 
                     run_search(&storage, &pool, &req, &worker_gen, &event_tx);
                 }
-            })
-            .expect("failed spawning search worker");
+            })?;
 
-        SearchWorker { req_tx, event_rx }
+        Ok(SearchWorker { req_tx, event_rx })
     }
 }
 

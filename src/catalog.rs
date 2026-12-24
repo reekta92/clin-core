@@ -77,7 +77,163 @@ pub enum CatalogEvent {
     },
 }
 
-pub fn build_notes_worker_pool() -> anyhow::Result<Arc<rayon::ThreadPool>> {
+use crate::config::{ClinConfig, ListConfig, SortField, SortOrder};
+use crate::paths::AppPaths;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Startup {
+    Blocking,
+    Cached,
+}
+
+pub struct Catalog {
+    pub notes: Vec<NoteSummary>,
+    pub folders: Vec<String>,
+    pub stamps: HashMap<String, FileStamp>,
+    pub complete: bool,
+    pub generation: Arc<AtomicU64>,
+    pub commands: SyncSender<CatalogCommand>,
+    pub events: Receiver<CatalogEvent>,
+    pub pool: Arc<rayon::ThreadPool>,
+}
+
+/// Start a vault-scoped worker. Cached notes are provisional until a complete scan.
+pub fn start(
+    storage: &Storage,
+    list: &ListConfig,
+    paths: Option<&AppPaths>,
+    startup: Startup,
+) -> Result<Catalog> {
+    let (pool, vault_id) = match startup {
+        Startup::Blocking => (
+            build_notes_worker_pool()?,
+            crate::local_state::vault_identity_path(&storage.data_dir)?,
+        ),
+        Startup::Cached => (
+            build_notes_worker_pool().or_else(|_| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .map(Arc::new)
+            })?,
+            crate::local_state::vault_identity_path(&storage.data_dir)
+                .unwrap_or_else(|_| storage.data_dir.join("vault_id")),
+        ),
+    };
+    let digest = crate::paths::vault_cache_digest(&vault_id);
+    let cache_path = paths
+        .map(|p| p.scoped_summary_cache_path(digest))
+        .unwrap_or_default();
+    let hidden = list.show_hidden_files;
+    let extensions = &list.file_extensions;
+    let (notes, map, folders, complete) = match startup {
+        Startup::Blocking => {
+            let load = load_notes_blocking(storage, &pool, hidden, extensions)?;
+            (load.summaries, load.map, load.folders, load.complete)
+        }
+        Startup::Cached => {
+            let (notes, map, folders) =
+                load_persisted_note_cache(storage, &cache_path, digest, hidden, extensions);
+            (notes, map, folders, false)
+        }
+    };
+    let stamps = map
+        .iter()
+        .map(|(id, (stamp, _))| (id.clone(), *stamp))
+        .collect();
+    let (commands, cmd_rx) = std::sync::mpsc::sync_channel(32);
+    let (evt_tx, events) = std::sync::mpsc::sync_channel(4);
+    let generation = Arc::new(AtomicU64::new(1));
+    spawn_catalog_worker(
+        storage.clone(),
+        pool.clone(),
+        cache_path,
+        digest,
+        hidden,
+        extensions.clone(),
+        map,
+        folders.clone(),
+        complete,
+        generation.clone(),
+        cmd_rx,
+        evt_tx,
+    )?;
+    if !complete {
+        commands
+            .try_send(CatalogCommand::Reconcile {
+                generation: 1,
+                show_hidden: hidden,
+                extensions: extensions.clone(),
+            })
+            .map_err(|_| anyhow::anyhow!("catalog worker unavailable at startup"))?;
+    }
+    Ok(Catalog {
+        notes,
+        folders,
+        stamps,
+        complete,
+        generation,
+        commands,
+        events,
+        pool,
+    })
+}
+
+pub fn sort_notes(notes: &mut [NoteSummary], pinned: bool, field: SortField, order: SortOrder) {
+    let ascending = order == SortOrder::Ascending;
+    if field == SortField::Title {
+        if ascending {
+            notes.sort_by_cached_key(|note| {
+                (
+                    !pinned || !note.pinned,
+                    note.id.ends_with(".clin"),
+                    note.file_stem().to_lowercase(),
+                )
+            });
+        } else {
+            notes.sort_by_cached_key(|note| {
+                (
+                    !pinned || !note.pinned,
+                    note.id.ends_with(".clin"),
+                    std::cmp::Reverse(note.file_stem().to_lowercase()),
+                )
+            });
+        }
+    } else {
+        notes.sort_by(|a, b| {
+            let prefix = (!pinned || !a.pinned, a.id.ends_with(".clin"))
+                .cmp(&(!pinned || !b.pinned, b.id.ends_with(".clin")));
+            prefix.then_with(|| {
+                if ascending {
+                    a.updated_at.cmp(&b.updated_at)
+                } else {
+                    b.updated_at.cmp(&a.updated_at)
+                }
+            })
+        });
+    }
+}
+
+pub fn index(
+    config: &ClinConfig,
+    notes: &[NoteSummary],
+    revision: u64,
+) -> crate::note_index::NoteIndex {
+    let rules = if config.features.smart_folders.is_enabled() {
+        config.list.custom_smart_folders.as_slice()
+    } else {
+        &[]
+    };
+    crate::note_index::NoteIndex::build(
+        revision,
+        notes,
+        rules,
+        crate::now_unix_secs(),
+        &config.features,
+    )
+}
+
+fn build_notes_worker_pool() -> anyhow::Result<Arc<rayon::ThreadPool>> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().saturating_sub(1).clamp(1, 4))
         .unwrap_or(1);
@@ -95,6 +251,7 @@ pub fn apply_event<S: std::hash::BuildHasher>(
     notes: &mut Vec<NoteSummary>,
     stamps: &mut HashMap<String, FileStamp, S>,
     catalog_folders: &mut Vec<String>,
+    complete: &mut bool,
 ) -> bool {
     match event {
         CatalogEvent::Delta {
@@ -145,10 +302,14 @@ pub fn apply_event<S: std::hash::BuildHasher>(
         }
         CatalogEvent::Finished {
             generation,
-            complete: true,
+            complete: finished,
             snapshot,
             ..
         } if *generation == current => {
+            *complete = *finished;
+            if !*finished {
+                return false;
+            }
             notes.clear();
             stamps.clear();
             for (note, stamp) in snapshot.drain(..) {
@@ -266,6 +427,9 @@ fn save_persisted_note_cache(
     folders: &[String],
     map: &HashMap<String, (FileStamp, NoteSummary)>,
 ) -> Result<()> {
+    if cache_path.as_os_str().is_empty() {
+        return Ok(());
+    }
     let mut sorted_entries: Vec<_> = map
         .iter()
         .map(|(id, (stamp, summary))| (id.clone(), *stamp, summary.clone()))
@@ -320,8 +484,8 @@ fn send_event(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
-pub fn spawn_catalog_worker(
+#[allow(clippy::too_many_arguments)]
+fn spawn_catalog_worker(
     storage: Storage,
     pool: Arc<rayon::ThreadPool>,
     cache_path: PathBuf,
@@ -334,7 +498,7 @@ pub fn spawn_catalog_worker(
     generation: Arc<AtomicU64>,
     cmd_rx: Receiver<CatalogCommand>,
     event_tx: SyncSender<CatalogEvent>,
-) {
+) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("catalog-worker".to_string())
         .spawn(move || {
@@ -741,8 +905,8 @@ pub fn spawn_catalog_worker(
                     }
                 }
             }
-        })
-        .expect("failed spawning catalog worker");
+        })?;
+    Ok(())
 }
 pub fn shutdown(
     generation: &AtomicU64,
