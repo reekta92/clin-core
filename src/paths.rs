@@ -62,6 +62,7 @@ use std::path::{Path, PathBuf};
 /// All well-known support paths derived from config, data-local, and cache roots.
 #[derive(Clone, Debug)]
 pub struct AppPaths {
+    config_file: PathBuf,
     /// Directory containing `config.toml` (parent of `--config` path, or XDG config).
     config_dir: PathBuf,
     /// The default XDG config directory (used as fallback for legacy lookups).
@@ -107,6 +108,7 @@ impl AppPaths {
                 .to_path_buf();
 
             Ok(Self {
+                config_file,
                 config_dir,
                 default_config_dir: proj.config_dir().to_path_buf(),
                 data_local_dir: proj.data_local_dir().to_path_buf(),
@@ -127,6 +129,7 @@ impl AppPaths {
             .context("config path has no parent")?
             .to_path_buf();
         Ok(Self {
+            config_file,
             config_dir,
             default_config_dir,
             data_local_dir,
@@ -136,6 +139,12 @@ impl AppPaths {
 
     // -- Borrowed getters ---------------------------------------------------
 
+    pub fn config_file(&self) -> &Path {
+        &self.config_file
+    }
+    pub(crate) fn default_config_dir(&self) -> &Path {
+        &self.default_config_dir
+    }
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
     }

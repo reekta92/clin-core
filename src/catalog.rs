@@ -77,6 +77,90 @@ pub enum CatalogEvent {
     },
 }
 
+pub fn build_notes_worker_pool() -> anyhow::Result<Arc<rayon::ThreadPool>> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).clamp(1, 4))
+        .unwrap_or(1);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("notes-worker-{i}"))
+        .build()?;
+    Ok(Arc::new(pool))
+}
+
+/// Apply only the current generation. A complete snapshot repairs deltas skipped during cancellation.
+pub fn apply_event<S: std::hash::BuildHasher>(
+    event: &mut CatalogEvent,
+    current: u64,
+    notes: &mut Vec<NoteSummary>,
+    stamps: &mut HashMap<String, FileStamp, S>,
+    catalog_folders: &mut Vec<String>,
+) -> bool {
+    match event {
+        CatalogEvent::Delta {
+            generation,
+            folders,
+            upserts,
+            removed,
+            ..
+        } if *generation == current => {
+            let folders = folders.take();
+            let removed = std::mem::take(removed);
+            let upserts = std::mem::take(upserts);
+            let mut data_changed = false;
+            if let Some(f) = folders
+                && *catalog_folders != f
+            {
+                *catalog_folders = f;
+                data_changed = true;
+            }
+
+            if !upserts.is_empty() || !removed.is_empty() {
+                data_changed = true;
+                let removed_set: std::collections::HashSet<&str> =
+                    removed.iter().map(|s| s.as_str()).collect();
+                notes.retain(|n| !removed_set.contains(n.id.as_str()));
+                for r in &removed {
+                    stamps.remove(r);
+                }
+
+                let mut upsert_map: HashMap<String, (NoteSummary, crate::storage::FileStamp)> =
+                    upserts
+                        .into_iter()
+                        .map(|(summary, stamp)| (summary.id.clone(), (summary, stamp)))
+                        .collect();
+                for note in &mut *notes {
+                    if let Some((summary, stamp)) = upsert_map.remove(&note.id) {
+                        stamps.insert(note.id.clone(), stamp);
+                        *note = summary;
+                    }
+                }
+                for (id, (summary, stamp)) in upsert_map {
+                    stamps.insert(id, stamp);
+                    notes.push(summary);
+                }
+            }
+
+            data_changed
+        }
+        CatalogEvent::Finished {
+            generation,
+            complete: true,
+            snapshot,
+            ..
+        } if *generation == current => {
+            notes.clear();
+            stamps.clear();
+            for (note, stamp) in snapshot.drain(..) {
+                stamps.insert(note.id.clone(), stamp);
+                notes.push(note);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 pub struct BlockingCatalogLoad {
     pub summaries: Vec<NoteSummary>,
     pub map: HashMap<String, (FileStamp, NoteSummary)>,

@@ -111,12 +111,10 @@ impl DocumentSnapshot {
     pub fn exists(&self) -> bool {
         self.existing
     }
-    #[must_use]
-    pub fn for_destination(&self, id: String) -> Self {
+    pub(super) fn for_destination(&self, id: String) -> Self {
         Self { id, ..self.clone() }
     }
-    #[must_use]
-    pub fn retain_recovery_id(mut self, previous: &Self) -> Self {
+    pub(super) fn retain_recovery_id(mut self, previous: &Self) -> Self {
         self.recovery_id = previous.recovery_id;
         self
     }
@@ -363,6 +361,10 @@ impl Storage {
         baseline: &DocumentSnapshot,
         source: &str,
     ) -> Result<DocumentSnapshot> {
+        anyhow::ensure!(
+            baseline.exists(),
+            "new documents must be created, not replaced"
+        );
         self.replace_document_locked(baseline.id(), baseline.source(), source)?;
         Ok(DocumentSnapshot {
             id: baseline.id.clone(),

@@ -27,7 +27,9 @@ fn inspection_and_competing_clients() -> anyhow::Result<()> {
 
     a.saved_data_writer()?.save_document(&first, "winner\n")?;
     let working = String::from("unsaved\n");
-    let stale = b.save_document(&second, &working).unwrap_err();
+    let stale = b
+        .save_document(&second, &working)
+        .expect_err("stale revision must fail");
     assert_eq!(error_code(&stale), ErrorCode::StaleRevision);
     assert_eq!(fs::read_to_string(&path)?, "winner\n");
     let current = b.load_note("one.md")?.baseline.expect("reloaded revision");

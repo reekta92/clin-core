@@ -152,13 +152,26 @@ impl ClinConfig {
     }
 
     fn load_inner(warnings: &mut Vec<String>) -> Result<Self> {
-        let locked = document::ConfigFile::lock(&Self::config_path()?, true)?;
-        let mut config = Self::load_at(&locked.path, warnings)?;
+        let paths = crate::paths::AppPaths::discover(Self::config_path()?)?;
+        Self::load_profile(&paths, warnings)
+    }
+
+    /// Interactive config load, including migration into this profile's support roots.
+    pub fn load_profile(
+        paths: &crate::paths::AppPaths,
+        warnings: &mut Vec<String>,
+    ) -> Result<Self> {
+        let locked = document::ConfigFile::lock(paths.config_file(), true)?;
+        let mut config = Self::load_at(&locked.path, paths, warnings)?;
         config.saved_source = Some((locked.path.clone(), document::read_source(&locked.path)?));
         Ok(config)
     }
 
-    fn load_at(config_path: &Path, warnings: &mut Vec<String>) -> Result<Self> {
+    fn load_at(
+        config_path: &Path,
+        paths: &crate::paths::AppPaths,
+        warnings: &mut Vec<String>,
+    ) -> Result<Self> {
         if !config_path.exists() {
             if let Some(parent) = config_path.parent() {
                 fs::create_dir_all(parent).context("failed to create config directory")?;
@@ -166,9 +179,7 @@ impl ClinConfig {
             // macOS migration: if old Library/Application Support config exists, move to new location
             #[cfg(target_os = "macos")]
             {
-                let old_proj_dirs = directories::ProjectDirs::from("com", "clin", "clin")
-                    .ok_or_else(|| anyhow::anyhow!("no home dir"))?;
-                let old_config_dir = old_proj_dirs.config_dir();
+                let old_config_dir = paths.default_config_dir();
                 let old_config_path = old_config_dir.join("config.toml");
                 if old_config_path.exists() {
                     // Copy entire old config dir contents to new location
@@ -183,18 +194,7 @@ impl ClinConfig {
                 }
             }
 
-            #[cfg(target_os = "macos")]
-            let graf_path = {
-                let old_pd = directories::ProjectDirs::from("com", "clin", "clin")
-                    .ok_or_else(|| anyhow::anyhow!("no home dir"))?;
-                old_pd.config_dir().join("graf.toml")
-            };
-            #[cfg(not(target_os = "macos"))]
-            let graf_path = {
-                let proj_dirs = directories::ProjectDirs::from("com", "clin", "clin")
-                    .ok_or_else(|| anyhow::anyhow!("no home dir"))?;
-                proj_dirs.config_dir().join("graf.toml")
-            };
+            let graf_path = paths.default_config_dir().join("graf.toml");
             let mut config = Self::default();
 
             if graf_path.exists() {
@@ -218,7 +218,7 @@ impl ClinConfig {
         }
 
         let content = fs::read_to_string(config_path).context("failed to read config")?;
-        Self::parse_config(content, Some(config_path), warnings)
+        Self::parse_config(content, Some((config_path, paths)), warnings)
     }
 
     /// Load configuration without creating files, persisting migrations, or falling back
@@ -235,14 +235,14 @@ impl ClinConfig {
 
     fn parse_config(
         mut content: String,
-        migration_path: Option<&Path>,
+        migration: Option<(&Path, &crate::paths::AppPaths)>,
         warnings: &mut Vec<String>,
     ) -> Result<Self> {
         let mut document: toml_edit::DocumentMut =
             content.parse().context("failed to parse config")?;
         if retired::remove_retired_options(&mut document) {
             content = document.to_string();
-            if let Some(config_path) = migration_path {
+            if let Some((config_path, _)) = migration {
                 match crate::fsutil::atomic_write(config_path, content.as_bytes()) {
                 Ok(()) => warnings.push("Removed retired backup/encryption options and title-to-filename syncing. Ordinary saves now keep filenames stable; legacy encrypted data and keys remain untouched.".into()),
                 Err(error) => warnings.push(format!("Retired settings ignored, but config cleanup failed: {error:#}")),
@@ -470,9 +470,7 @@ impl ClinConfig {
                     Some(toml::Value::String(p)) => crate::config::path::expand_path(p),
                     _ => Self::default_storage_path()?,
                 };
-                if let Some(config_path) = migration_path
-                    && let Ok(paths) = crate::paths::AppPaths::discover(config_path.to_path_buf())
-                {
+                if let Some((_, paths)) = migration {
                     let state_path = paths.state_path();
                     if let Err(e) = crate::local_state::LocalState::update(&state_path, |s| {
                         if s.storage_migration.is_none() {
@@ -514,10 +512,7 @@ impl ClinConfig {
                     };
                     if let Ok(vault_id) = crate::local_state::vault_identity_path(&storage_path) {
                         let vault_key = vault_id.to_string_lossy().into_owned();
-                        if let Some(config_path) = migration_path
-                            && let Ok(paths) =
-                                crate::paths::AppPaths::discover(config_path.to_path_buf())
-                        {
+                        if let Some((_, paths)) = migration {
                             let state_path = paths.state_path();
                             if let Err(e) =
                                 crate::local_state::LocalState::update(&state_path, |s| {
@@ -646,7 +641,7 @@ impl ClinConfig {
                 .parse()?;
             merge::merge_edit_item(document.as_item_mut(), migrated.into_item());
             let migrated_content = document.to_string();
-            if let Some(config_path) = migration_path {
+            if let Some((config_path, _)) = migration {
                 let _ = crate::fsutil::atomic_write(config_path, migrated_content.as_bytes());
             }
             let mut config: ClinConfig =

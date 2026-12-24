@@ -1,6 +1,11 @@
+//! Explicit profiles for non-interactive vault access.
 use crate::config::{ClinConfig, document, vaults::same_vault};
-use anyhow::ensure;
+use crate::operation::{ErrorCode, OperationError};
+use crate::storage::Storage;
+use anyhow::{Result, ensure};
 use serde_json::json;
+use std::path::PathBuf;
+
 pub struct VaultSelection {
     pub previous: PathBuf,
     pub target: PathBuf,
@@ -8,7 +13,42 @@ pub struct VaultSelection {
     pub migration: Option<crate::local_state::StorageMigrationState>,
 }
 
+pub struct VaultContext {
+    pub config: ClinConfig,
+    pub config_path: PathBuf,
+    pub vault: PathBuf,
+}
+
 impl VaultContext {
+    pub fn open(config: Option<PathBuf>, vault: Option<PathBuf>) -> Result<Self> {
+        let explicit = config.is_some();
+        let config_path = config.map_or_else(ClinConfig::config_path, Ok)?;
+        let config = ClinConfig::read_existing(&config_path, !explicit).map_err(|error| {
+            if error.downcast_ref::<std::io::Error>().is_some() {
+                error
+            } else {
+                OperationError::new(
+                    ErrorCode::InvalidInput,
+                    format!("Invalid configuration: {error:#}"),
+                )
+                .into()
+            }
+        })?;
+        let vault = match vault.or_else(|| config.core.storage_path.clone()) {
+            Some(path) => crate::config::expand_path(&path.to_string_lossy()),
+            None => ClinConfig::default_storage_path()?,
+        };
+        Ok(Self {
+            config,
+            config_path,
+            vault: std::path::absolute(vault)?,
+        })
+    }
+
+    pub fn storage(&self) -> Result<Storage> {
+        Storage::open_existing(&self.config, &self.vault, &self.config_path)
+    }
+
     fn current_config(&self, locked: &document::ConfigFile) -> Result<ClinConfig> {
         ClinConfig::read_existing(
             &locked.path,
@@ -24,6 +64,37 @@ impl VaultContext {
         next: Option<PathBuf>,
         paths: &crate::paths::AppPaths,
     ) -> Result<VaultSelection> {
+        ensure!(
+            paths.config_file() == self.config_path,
+            "storage selection must use the active profile"
+        );
+        let next = if let Some(path) = next {
+            let path = crate::config::expand_path(&path.to_string_lossy());
+            if !path.is_absolute() {
+                return Err(OperationError::new(
+                    ErrorCode::InvalidInput,
+                    "Storage path must expand to an absolute path.",
+                )
+                .into());
+            }
+            match std::fs::metadata(&path) {
+                Ok(metadata) if !metadata.is_dir() => {
+                    return Err(OperationError::new(
+                        ErrorCode::InvalidInput,
+                        "Storage path must name a directory.",
+                    )
+                    .into());
+                }
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+
+            Some(path)
+        } else {
+            None
+        };
         let locked = document::ConfigFile::lock(&self.config_path, false)?;
         let mut config = self.current_config(&locked)?;
         let previous = config.configured_vault()?;
@@ -85,47 +156,5 @@ impl VaultContext {
         }
 
         Ok((locked.path.clone(), config.goals, changed))
-    }
-}
-use crate::operation::{ErrorCode, OperationError};
-use crate::storage::Storage;
-use anyhow::Result;
-use std::path::PathBuf;
-
-/// Command options stay local so shell invocations can use independent contexts.
-pub struct VaultContext {
-    pub config: ClinConfig,
-    pub config_path: PathBuf,
-    pub vault: PathBuf,
-}
-
-impl VaultContext {
-    pub fn open(config: Option<PathBuf>, vault: Option<PathBuf>) -> Result<Self> {
-        let explicit = config.is_some();
-        let config_path = config.map_or_else(ClinConfig::config_path, Ok)?;
-        let config = ClinConfig::read_existing(&config_path, !explicit).map_err(|error| {
-            if error.downcast_ref::<std::io::Error>().is_some() {
-                error
-            } else {
-                OperationError::new(
-                    ErrorCode::InvalidInput,
-                    format!("Invalid configuration: {error:#}"),
-                )
-                .into()
-            }
-        })?;
-        let vault = match vault.or_else(|| config.core.storage_path.clone()) {
-            Some(path) => crate::config::expand_path(&path.to_string_lossy()),
-            None => ClinConfig::default_storage_path()?,
-        };
-        Ok(Self {
-            config,
-            config_path,
-            vault: std::path::absolute(vault)?,
-        })
-    }
-
-    pub fn storage(&self) -> Result<Storage> {
-        Storage::open_existing(&self.config, &self.vault, &self.config_path)
     }
 }

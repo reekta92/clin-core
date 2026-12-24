@@ -209,28 +209,13 @@ impl Storage {
             notes_dir: data_dir.clone(),
             templates_dir: data_dir.join(".clin/templates"),
             data_dir,
-            config_dir: crate::paths::AppPaths::discover(config_path.to_owned())?
-                .config_dir()
+            config_dir: config_path
+                .parent()
+                .context("config path has no parent")?
                 .to_owned(),
             skip_dir_patterns,
             frontmatter_policy: config.notes.frontmatter.clone(),
         })
-    }
-
-    pub fn init(is_drawing: fn(serde_json::Value) -> bool) -> (Result<Self>, Vec<String>) {
-        let (config_res, mut warnings) = ClinConfig::load();
-        let config = match config_res {
-            Ok(config) => config,
-            Err(error) => {
-                warnings.push(format!(
-                    "Config error: {error}. Falling back to default configuration."
-                ));
-                ClinConfig::default()
-            }
-        };
-        let (result, init_warnings) = Self::init_with_config(&config, is_drawing);
-        warnings.extend(init_warnings);
-        (result, warnings)
     }
 
     /// Initialize storage layout from an already-validated candidate config.
@@ -271,9 +256,19 @@ impl Storage {
             migrate_legacy_default_vault(&data_dir, warnings);
         }
 
-        let config_dir = crate::paths::AppPaths::discover(ClinConfig::config_path()?)?
-            .config_dir()
-            .to_owned();
+        let paths = crate::paths::AppPaths::discover(ClinConfig::config_path()?)?;
+        Self::initialize(bootstrap, data_dir, &paths, is_drawing, warnings)
+    }
+
+    /// Initialize only the selected vault. No process overrides or legacy default vault discovery.
+    pub fn initialize(
+        bootstrap: &ClinConfig,
+        data_dir: PathBuf,
+        paths: &crate::paths::AppPaths,
+        is_drawing: fn(serde_json::Value) -> bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Self> {
+        let config_dir = paths.config_dir().to_owned();
 
         let notes_dir = data_dir.clone();
         let templates_dir = data_dir.join(".clin").join("templates");
@@ -895,7 +890,12 @@ impl Storage {
         Ok(self.save_note_snapshot(id, note)?.id().to_owned())
     }
 
-    pub fn note_target_id(&self, id: &str, note: &Note) -> Result<String> {
+    fn note_target_id(
+        &self,
+        id: &str,
+        baseline: Option<&documents::DocumentSnapshot>,
+        title: &str,
+    ) -> Result<String> {
         self.document_path(id)?;
         let ext = Path::new(id)
             .extension()
@@ -904,11 +904,7 @@ impl Storage {
         if ext.eq_ignore_ascii_case("base") {
             anyhow::bail!("Bases files must use document storage");
         }
-        if note
-            .baseline
-            .as_ref()
-            .is_some_and(documents::DocumentSnapshot::exists)
-        {
+        if baseline.is_some_and(documents::DocumentSnapshot::exists) {
             return Ok(id.to_owned());
         }
         if self.note_path(id).exists() {
@@ -919,7 +915,7 @@ impl Storage {
         } else {
             "md"
         };
-        let stem = self.note_file_stem_from_title(&note.title);
+        let stem = self.note_file_stem_from_title(title);
         Ok(self.unique_note_id(&stem, ext, id))
     }
 
@@ -1063,27 +1059,57 @@ impl Storage {
         edit_properties(source, &changes)
     }
 
+    /// Save a validated editor source without deriving an existing file's ID from its title.
+    pub fn save_prepared_note(
+        &self,
+        baseline: &documents::DocumentSnapshot,
+        title: &str,
+        source: &str,
+    ) -> Result<documents::DocumentSnapshot> {
+        let target = self.note_target_id(baseline.id(), Some(baseline), title)?;
+        self.publish_note(baseline.id(), Some(baseline), &target, source)
+    }
+
+    fn publish_note(
+        &self,
+        id: &str,
+        baseline: Option<&documents::DocumentSnapshot>,
+        target: &str,
+        source: &str,
+    ) -> Result<documents::DocumentSnapshot> {
+        if let Some(baseline) = baseline.filter(|b| b.exists()) {
+            anyhow::ensure!(
+                baseline.id() == id,
+                "note identity changed; reload before saving"
+            );
+            self.save_document(baseline, source)
+        } else {
+            let saved = self.create_document(target, source)?;
+            Ok(match baseline {
+                Some(b) => saved.retain_recovery_id(b),
+                None => saved,
+            })
+        }
+    }
+
+    pub fn draft_destination(
+        &self,
+        baseline: &documents::DocumentSnapshot,
+        title: &str,
+    ) -> Result<documents::DocumentSnapshot> {
+        let target = self.note_target_id(baseline.id(), Some(baseline), title)?;
+        Ok(baseline.for_destination(target))
+    }
+
     pub fn save_note_snapshot(
         &mut self,
         id: &str,
         note: &Note,
     ) -> Result<documents::DocumentSnapshot> {
-        let target = self.note_target_id(id, note)?;
+        let baseline = note.baseline.as_ref();
+        let target = self.note_target_id(id, baseline, &note.title)?;
         let source = self.note_source(&target, note)?;
-        let saved =
-            if let Some(baseline) = note.baseline.as_ref().filter(|baseline| baseline.exists()) {
-                if baseline.id() != id {
-                    anyhow::bail!("note identity changed; reload before saving");
-                }
-                self.save_document(baseline, &source)?
-            } else {
-                self.create_document(&target, &source)?
-            };
-        if let Some(baseline) = note.baseline.as_ref() {
-            Ok(saved.retain_recovery_id(baseline))
-        } else {
-            Ok(saved)
-        }
+        self.publish_note(id, baseline, &target, &source)
     }
 
     pub fn rename_note(&mut self, id: &str, new_title: &str) -> Result<String> {

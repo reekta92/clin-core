@@ -51,6 +51,20 @@ fn persist(storage: &Storage, pending: &Jobs, error: &Mutex<Option<String>>) -> 
     failure.map_or(Ok(()), Err)
 }
 
+impl Storage {
+    /// Acknowledge pending writes for this editor before removing its record.
+    pub fn finish_draft(
+        &self,
+        worker: Option<&DraftWorker>,
+        snapshot: &DocumentSnapshot,
+    ) -> Result<()> {
+        if let Some(worker) = worker {
+            worker.forget(snapshot.recovery_id())?;
+        }
+        self.clear_document_draft(snapshot)
+    }
+}
+
 impl DraftWorker {
     pub fn spawn(storage: Storage) -> Result<Self> {
         let lease = storage.recovery_guard(false)?;
