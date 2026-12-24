@@ -1,0 +1,23 @@
+name: Core CI
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        rust: ["1.90.0", stable]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "${{ matrix.rust }}" --profile minimal --component rustfmt,clippy
+      - run: rustup override set "${{ matrix.rust }}"
+      - run: cargo test --locked --no-default-features
+      - if: matrix.rust == 'stable'
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          bash scripts/check-consumer.sh

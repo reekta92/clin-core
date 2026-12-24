@@ -18,7 +18,9 @@ fn paired_renames_are_incremental_but_unknown_changes_reconcile() {
     let mut send = |event| {
         tx.send(WatchedFsEvent {
             event,
-            observed_at: Instant::now() - Duration::from_secs(1),
+            observed_at: Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("monotonic clock"),
         })
         .expect("receiver");
         poll(root, &rx, &overflow, &mut pending, &mut started, |_| {})
