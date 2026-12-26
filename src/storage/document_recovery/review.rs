@@ -152,7 +152,7 @@ impl Storage {
             (Decision::Apply, ReviewStatus::Ready) => {
                 let snapshot = self.load_document(&current.id)?;
                 ensure!(Some(snapshot.source()) == current.disk(), stale());
-                self.save_document_locked(&snapshot, current.local())?;
+                self.save_at_locked(self.direct_note(&current.id)?, &snapshot, current.local())?;
             }
             (Decision::Cleanup, ReviewStatus::Published) => {
                 #[cfg(unix)]

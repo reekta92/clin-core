@@ -361,11 +361,20 @@ impl Storage {
         baseline: &DocumentSnapshot,
         source: &str,
     ) -> Result<DocumentSnapshot> {
+        self.save_at_locked(self.document_path(baseline.id())?, baseline, source)
+    }
+
+    pub(super) fn save_at_locked(
+        &self,
+        path: PathBuf,
+        baseline: &DocumentSnapshot,
+        source: &str,
+    ) -> Result<DocumentSnapshot> {
         anyhow::ensure!(
             baseline.exists(),
             "new documents must be created, not replaced"
         );
-        self.replace_document_locked(baseline.id(), baseline.source(), source)?;
+        self.replace_document_locked(path, baseline.source(), source)?;
         Ok(DocumentSnapshot {
             id: baseline.id.clone(),
             source: source.into(),
@@ -376,10 +385,10 @@ impl Storage {
 
     pub fn replace_document(&self, id: &str, before: &str, source: &str) -> Result<()> {
         let _guard = self.write_guard()?;
-        self.replace_document_locked(id, before, source)
+        self.replace_document_locked(self.document_path(id)?, before, source)
     }
 
-    fn replace_document_locked(&self, id: &str, before: &str, source: &str) -> Result<()> {
+    fn replace_document_locked(&self, path: PathBuf, before: &str, source: &str) -> Result<()> {
         if source.len() > 16 * 1024 * 1024 {
             return Err(OperationError::new(
                 ErrorCode::InvalidInput,
@@ -387,7 +396,6 @@ impl Storage {
             )
             .into());
         }
-        let path = self.document_path(id)?;
         let current = read_bounded_text(&path, 16 * 1024 * 1024)?;
         if current != before {
             return Err(OperationError::new(

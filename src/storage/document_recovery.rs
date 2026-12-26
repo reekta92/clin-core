@@ -531,7 +531,12 @@ impl Storage {
                     Record::Draft((id, before, after)) => {
                         let current = self.load_document(&id)?;
                         if current.source() == before {
-                            self.save_document(&current, &after)?;
+                            // A public alias can be retargeted after a checkpoint.
+                            if crate::notes::is_note(&id) {
+                                self.publish_edit(&current, &after)?;
+                            } else {
+                                self.save_document(&current, &after)?;
+                            }
                         } else if current.source() != after {
                             bail!("{id}: draft conflicts with external changes; draft retained");
                         }

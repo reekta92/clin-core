@@ -33,18 +33,20 @@ impl Storage {
         Ok(())
     }
 
-    pub(super) fn direct_note(&self, id: &str) -> Result<()> {
-        notes::note_path(self, id)?;
+    pub(super) fn direct_note(&self, id: &str) -> Result<std::path::PathBuf> {
+        let path = self.document_path(id)?;
         ensure!(
-            self.document_path(id)? == self.notes_dir.canonicalize()?.join(id),
-            OperationError::new(ErrorCode::Unsupported, "Note aliases are read-only.")
+            notes::is_note(id) && path == self.notes_dir.canonicalize()?.join(id),
+            OperationError::new(
+                ErrorCode::Unsupported,
+                "Only direct Markdown and text notes can be edited."
+            )
         );
-        Ok(())
+        Ok(path)
     }
 
     pub fn open_edit(&self, id: &str, revision: &str) -> Result<Note> {
-        self.direct_note(id)?;
-        let metadata = self.document_path(id)?.metadata()?;
+        let metadata = self.direct_note(id)?.metadata()?;
         ensure!(
             metadata.is_file() && !metadata.permissions().readonly(),
             OperationError::new(ErrorCode::PermissionDenied, "Note is not a writable file.")
@@ -62,8 +64,8 @@ impl Storage {
     /// exact bytes and retry only the sync, under the same writer lock.
     pub fn publish_edit(&self, baseline: &DocumentSnapshot, prepared: &str) -> Result<Publication> {
         let _writer = self.write_guard()?;
-        self.direct_note(baseline.id())?;
-        let result = self.save_document_locked(baseline, prepared);
+        let path = self.direct_note(baseline.id())?;
+        let result = self.save_at_locked(path, baseline, prepared);
         self.reconcile_edit(baseline, prepared, result)
     }
 

@@ -87,12 +87,15 @@ impl<'a> PropertyFrame<'a> {
             body.to_owned()
         };
         if let Some(range) = &self.yaml_range {
+            let closing = &self.source[range.end..self.source.len() - self.body.len()];
+            let separator = if !body.is_empty() && !closing.ends_with('\n') {
+                self.newline
+            } else {
+                ""
+            };
             format!(
-                "{}{}{}{}",
-                &self.source[..range.start],
-                yaml,
-                &self.source[range.end..self.source.len() - self.body.len()],
-                body
+                "{}{yaml}{closing}{separator}{body}",
+                &self.source[..range.start]
             )
         } else if yaml.is_empty() {
             format!("{}{body}", &self.source[..self.bom_len])
