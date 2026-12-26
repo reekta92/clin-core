@@ -66,6 +66,13 @@ impl Storage {
 }
 
 impl DraftWorker {
+    /// Hold the shared lease continuously from the final recovery check until shutdown.
+    pub fn for_edit(storage: &Storage) -> Result<Self> {
+        let worker = Self::spawn(storage.clone())?;
+        storage.check_edit_recovery()?;
+        Ok(worker)
+    }
+
     pub fn spawn(storage: Storage) -> Result<Self> {
         let lease = storage.recovery_guard(false)?;
         let pending: Jobs = Arc::new(Mutex::new(HashMap::new()));

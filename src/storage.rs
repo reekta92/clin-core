@@ -1,6 +1,7 @@
 pub mod document_recovery;
 pub mod documents;
 pub mod drafts;
+pub mod editing;
 mod folders;
 pub mod metadata;
 pub mod public_moves;

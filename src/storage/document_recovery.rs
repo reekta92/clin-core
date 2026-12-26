@@ -1,5 +1,8 @@
 //! Private plaintext recovery for guarded documents. Legacy encrypted records stay untouched.
 
+mod review;
+pub use review::{Decision, DraftReview, ReviewStatus};
+
 use super::{
     Storage,
     documents::{DocumentChange, DocumentSnapshot},
@@ -347,6 +350,9 @@ impl Storage {
         }
     }
     fn read_document_record(&self, path: &Path) -> Result<Record<Entry>> {
+        self.decode_record(path).map(|(record, _)| record)
+    }
+    fn decode_record(&self, path: &Path) -> Result<(Record<Entry>, Vec<u8>)> {
         let metadata = fs::symlink_metadata(path)?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             bail!("recovery record is not a real file");
@@ -365,7 +371,7 @@ impl Storage {
         if version != 2 || used != bytes.len() {
             bail!("unsupported document recovery record");
         }
-        Ok(record)
+        Ok((record, bytes))
     }
     pub fn retain_editor_draft(
         &self,

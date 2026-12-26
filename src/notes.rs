@@ -27,7 +27,14 @@ impl NoteEdit<'_> {
         } else {
             frame.yaml()
         };
-        Ok(frame.with_yaml_and_body(yaml, &self.body))
+        let source = frame.with_yaml_and_body(yaml, &self.body);
+        // A delimiter typed into a headerless body must not silently become metadata.
+        let parsed = PropertyFrame::parse(&source)?;
+        anyhow::ensure!(
+            parsed.body.replace("\r\n", "\n") == self.body.replace("\r\n", "\n"),
+            "Ambiguous body: the opening lines would be read as frontmatter"
+        );
+        Ok(source)
     }
 
     /// Apply the same managed-property policy for autosave and recoverable drafts.
