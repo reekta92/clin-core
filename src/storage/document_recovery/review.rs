@@ -93,7 +93,7 @@ impl Storage {
             Record::Draft((id, before, after)) => (id, before, after, None),
             Record::Editor(editor) if editor.before.is_some() && editor.input.is_none() => (
                 editor.id,
-                editor.before.unwrap(),
+                editor.before.expect("existing editor draft"),
                 editor.body,
                 Some(editor.title),
             ),

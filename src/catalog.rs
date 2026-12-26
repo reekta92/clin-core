@@ -233,7 +233,7 @@ pub fn index(
     )
 }
 
-fn build_notes_worker_pool() -> anyhow::Result<Arc<rayon::ThreadPool>> {
+pub(crate) fn build_notes_worker_pool() -> anyhow::Result<Arc<rayon::ThreadPool>> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().saturating_sub(1).clamp(1, 4))
         .unwrap_or(1);

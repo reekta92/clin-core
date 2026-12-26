@@ -7,6 +7,7 @@ pub struct SearchLineHit {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SearchNoteHit {
     pub note_id: std::sync::Arc<str>,
+    pub revision: String,
     pub match_count: usize,
     pub lines: Vec<SearchLineHit>,
     pub truncated: bool,
@@ -41,6 +42,15 @@ pub struct SearchWorker {
 }
 
 impl SearchWorker {
+    /// Search without starting a persisted catalog.
+    pub fn standalone(storage: Storage, generation: Arc<AtomicU64>) -> anyhow::Result<Self> {
+        Ok(Self::spawn(
+            storage,
+            crate::catalog::build_notes_worker_pool()?,
+            generation,
+        )?)
+    }
+
     pub fn spawn(
         storage: Storage,
         pool: Arc<rayon::ThreadPool>,
@@ -110,66 +120,69 @@ fn run_search(
             return;
         }
 
+        // Keep only small summaries, not up to 128 full documents and their raw sources.
         let chunk_results: Vec<_> = pool.install(|| {
             chunk
                 .par_iter()
-                .map(|id_arc| {
-                    let res = storage.load_note(id_arc);
-                    (id_arc.clone(), res)
+                .map(|id| -> anyhow::Result<_> {
+                    if gen_atomic.load(Ordering::Relaxed) != current_gen {
+                        return Ok(None);
+                    }
+                    let note = storage.load_note(id)?;
+                    let mut lines = Vec::new();
+                    let mut match_count = 0;
+                    for (idx, line) in note.content.lines().enumerate() {
+                        if gen_atomic.load(Ordering::Relaxed) != current_gen {
+                            return Ok(None);
+                        }
+                        if matcher.matches(line.trim()) {
+                            match_count += 1;
+                            if lines.len() < 200 {
+                                lines.push(SearchLineHit {
+                                    line_number: idx + 1,
+                                    snippet: crate::fsutil::truncate_ellipsis(line.trim(), 56),
+                                });
+                            }
+                        }
+                    }
+                    Ok((match_count > 0).then(|| SearchNoteHit {
+                        note_id: id.clone(),
+                        revision: note
+                            .baseline
+                            .expect("loaded note has a snapshot")
+                            .revision(),
+                        match_count,
+                        truncated: match_count > lines.len(),
+                        lines,
+                    }))
                 })
                 .collect()
         });
-
         let mut hits = Vec::new();
-
-        for (id_arc, res) in chunk_results {
+        for result in chunk_results {
             if gen_atomic.load(Ordering::SeqCst) != current_gen {
                 return;
             }
-
-            if global_line_count >= 20_000 {
-                globally_truncated = true;
-                break;
-            }
-
-            let note = match res {
-                Ok(n) => n,
+            let mut hit = match result {
+                Ok(Some(hit)) => hit,
+                Ok(None) => continue,
                 Err(_) => {
                     cumulative_errors += 1;
                     continue;
                 }
             };
-
-            let mut match_count = 0usize;
-            let mut lines = Vec::new();
-            let mut note_truncated = false;
-
-            for (line_idx, line) in note.content.lines().enumerate() {
-                let trimmed = line.trim();
-                let is_hit = matcher.matches(trimmed);
-
-                if is_hit {
-                    match_count += 1;
-                    if lines.len() < 200 && global_line_count < 20_000 {
-                        let snippet = crate::fsutil::truncate_ellipsis(trimmed, 56);
-                        lines.push(SearchLineHit {
-                            line_number: line_idx + 1,
-                            snippet,
-                        });
-                        global_line_count += 1;
-                    } else if lines.len() >= 200 {
-                        note_truncated = true;
-                    }
-                }
+            let remaining = 20_000 - global_line_count;
+            if hit.lines.len() > remaining {
+                hit.lines.truncate(remaining);
+                hit.truncated = true;
+                globally_truncated = true;
             }
-
-            if !lines.is_empty() {
-                hits.push(SearchNoteHit {
-                    note_id: id_arc,
-                    match_count,
-                    lines,
-                    truncated: note_truncated,
-                });
+            global_line_count += hit.lines.len();
+            if !hit.lines.is_empty() {
+                hits.push(hit);
+            }
+            if globally_truncated {
+                break;
             }
         }
 
@@ -225,6 +238,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn final_candidate_crossing_limit_reports_truncation() {
+        let tmp = TempDir::new().unwrap();
+        let storage = make_test_storage(tmp.path());
+        let note = storage
+            .create_document("hits.md", &"hit\n".repeat(200))
+            .unwrap();
+        storage
+            .create_document("one.md", "---\ntitle: Hit\n---\nx\r\nHIT")
+            .unwrap();
+        let worker = SearchWorker::standalone(storage, Arc::new(AtomicU64::new(1))).unwrap();
+        let mut ids = vec![Arc::from("hits.md"); 99];
+        ids.extend([
+            Arc::from("one.md"),
+            Arc::from("missing.md"),
+            Arc::from("hits.md"),
+        ]);
+        worker
+            .req_tx
+            .send(SearchRequest {
+                generation: 1,
+                query: "hit".into(),
+                candidate_ids: ids.into(),
+            })
+            .unwrap();
+        let SearchEvent::Batch {
+            hits,
+            errors,
+            globally_truncated,
+            ..
+        } = worker
+            .event_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(hits[0].revision, note.revision());
+        assert_eq!(hits[99].lines[0].line_number, 2);
+        assert_eq!(hits[100].lines.len(), 199);
+        assert!(globally_truncated && hits[100].truncated);
+        assert_eq!(errors, 1);
+    }
     #[test]
     fn grep_search_caps_and_reports_errors() {
         let tmp = TempDir::new().unwrap();
