@@ -233,6 +233,19 @@ impl ClinConfig {
         Ok(config)
     }
 
+    /// Revalidate the exact profile used to approve a separate operation.
+    pub fn check_current(&self, path: &Path) -> Result<()> {
+        let current = (document::identity(path)?, document::read_source(path)?);
+        anyhow::ensure!(
+            self.saved_source.as_ref() == Some(&current),
+            crate::operation::OperationError::new(
+                crate::operation::ErrorCode::StaleRevision,
+                "Profile changed; reload settings."
+            )
+        );
+        Ok(())
+    }
+
     fn parse_config(
         mut content: String,
         migration: Option<(&Path, &crate::paths::AppPaths)>,
@@ -675,6 +688,13 @@ impl ClinConfig {
         let current = document::read_source(config_path)?;
         let baseline = if let Some((path, source)) = &self.saved_source {
             anyhow::ensure!(
+                source.is_none() || current.is_some(),
+                crate::operation::OperationError::new(
+                    crate::operation::ErrorCode::StaleRevision,
+                    "Profile removed; reload settings."
+                )
+            );
+            anyhow::ensure!(
                 document::identity(path)? == *config_path,
                 crate::operation::OperationError::new(
                     crate::operation::ErrorCode::StaleRevision,
@@ -880,6 +900,21 @@ mod tests {
         assert_eq!(config.core.storage_path, Some(PathBuf::from("/old/vault")));
         assert_eq!(fs::read_to_string(&path).unwrap(), source);
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn removed_profile_invalidates_approval_and_save() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "# original")?;
+        let mut config = ClinConfig::read_existing(&path, false)?;
+        config.check_current(&path)?;
+        std::fs::remove_file(&path)?;
+        assert!(config.check_current(&path).is_err());
+        config.editor.soft_wrap = !config.editor.soft_wrap;
+        assert!(config.save_at(&path, false).is_err());
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[test]

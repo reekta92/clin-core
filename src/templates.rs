@@ -93,47 +93,59 @@ impl Template {
     }
 
     pub fn render_with_variables(&self, custom: &BTreeMap<String, String>) -> RenderedTemplate {
+        self.render_inner(custom, false)
+            .expect("permissive template rendering")
+    }
+
+    /// Reject failed property merges and limit the combined substitution output.
+    pub fn render_checked(&self, custom: &BTreeMap<String, String>) -> Result<RenderedTemplate> {
+        self.render_inner(custom, true)
+    }
+
+    fn render_inner(
+        &self,
+        custom: &BTreeMap<String, String>,
+        strict: bool,
+    ) -> Result<RenderedTemplate> {
         let vars = TemplateVariables::now();
         let mut missing = BTreeSet::new();
+        let mut remaining = if strict { 16 * 1024 * 1024 } else { usize::MAX };
+        let mut expand =
+            |text: &str| vars.substitute_with(text, custom, &mut missing, &mut remaining);
         let title = self
             .title
             .template
-            .as_ref()
-            .map(|t| vars.substitute_with(t, custom, &mut missing));
-        let mut content = vars.substitute_with(&self.content.template, custom, &mut missing);
+            .as_deref()
+            .map(&mut expand)
+            .transpose()?;
+        let mut content = expand(&self.content.template)?;
         if !self.frontmatter.is_empty() {
-            let changes: Vec<(String, Option<serde_yaml_ng::Value>)> = self
+            let changes = self
                 .frontmatter
                 .iter()
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        Some(toml_value_to_yaml(v, &vars, custom, &mut missing)),
-                    )
-                })
-                .collect();
-            if let Ok(merged) = crate::frontmatter::properties::edit_properties(&content, &changes)
-            {
-                content = merged;
+                .map(|(k, v)| Ok((k.clone(), Some(toml_value_to_yaml(v, &mut expand)?))))
+                .collect::<Result<Vec<_>>>()?;
+            match crate::frontmatter::properties::edit_properties(&content, &changes) {
+                Ok(merged) => content = merged,
+                Err(error) if strict => return Err(error),
+                Err(_) => {}
             }
         }
-        RenderedTemplate {
+        Ok(RenderedTemplate {
             title,
             content,
             missing_variables: missing.into_iter().collect(),
-        }
+        })
     }
 }
 
 fn toml_value_to_yaml(
     value: &toml::Value,
-    vars: &TemplateVariables,
-    custom: &BTreeMap<String, String>,
-    missing: &mut BTreeSet<String>,
-) -> serde_yaml_ng::Value {
+    expand: &mut impl FnMut(&str) -> Result<String>,
+) -> Result<serde_yaml_ng::Value> {
     use serde_yaml_ng::Value;
-    match value {
-        toml::Value::String(s) => Value::String(vars.substitute_with(s, custom, missing)),
+    Ok(match value {
+        toml::Value::String(s) => Value::String(expand(s)?),
         toml::Value::Integer(i) => Value::Number((*i).into()),
         toml::Value::Float(f) => Value::Number((*f).into()),
         toml::Value::Boolean(b) => Value::Bool(*b),
@@ -141,20 +153,15 @@ fn toml_value_to_yaml(
         toml::Value::Array(items) => Value::Sequence(
             items
                 .iter()
-                .map(|v| toml_value_to_yaml(v, vars, custom, missing))
-                .collect(),
+                .map(|v| toml_value_to_yaml(v, expand))
+                .collect::<Result<_>>()?,
         ),
         toml::Value::Table(tbl) => Value::Mapping(
             tbl.iter()
-                .map(|(k, v)| {
-                    (
-                        Value::String(k.clone()),
-                        toml_value_to_yaml(v, vars, custom, missing),
-                    )
-                })
-                .collect(),
+                .map(|(k, v)| Ok((Value::String(k.clone()), toml_value_to_yaml(v, expand)?)))
+                .collect::<Result<_>>()?,
         ),
-    }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -184,7 +191,14 @@ impl TemplateVariables {
 
     #[cfg(test)]
     fn substitute(&self, template: &str) -> String {
-        self.substitute_with(template, &BTreeMap::new(), &mut BTreeSet::new())
+        let mut remaining = usize::MAX;
+        self.substitute_with(
+            template,
+            &BTreeMap::new(),
+            &mut BTreeSet::new(),
+            &mut remaining,
+        )
+        .unwrap()
     }
 
     fn substitute_with(
@@ -192,11 +206,19 @@ impl TemplateVariables {
         template: &str,
         custom: &BTreeMap<String, String>,
         missing: &mut BTreeSet<String>,
-    ) -> String {
-        let mut output = String::with_capacity(template.len());
+        remaining: &mut usize,
+    ) -> Result<String> {
+        let mut output = String::with_capacity(template.len().min(*remaining));
+        let mut append = |text: &str| -> Result<()> {
+            *remaining = remaining
+                .checked_sub(text.len())
+                .context("Template expansion exceeds 16 MiB")?;
+            output.push_str(text);
+            Ok(())
+        };
         let mut rest = template;
         while let Some(start) = rest.find('{') {
-            output.push_str(&rest[..start]);
+            append(&rest[..start])?;
             rest = &rest[start..];
             if let Some(boundary) = rest[1..].find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             {
@@ -214,20 +236,20 @@ impl TemplateVariables {
                         _ => custom.get(name),
                     };
                     if let Some(value) = value {
-                        output.push_str(value);
+                        append(value)?;
                     } else {
-                        output.push_str(&rest[..=end]);
+                        append(&rest[..=end])?;
                         missing.insert(name.to_string());
                     }
                     rest = &rest[end + 1..];
                     continue;
                 }
             }
-            output.push('{');
+            append("{")?;
             rest = &rest[1..];
         }
-        output.push_str(rest);
-        output
+        append(rest)?;
+        Ok(output)
     }
 }
 
@@ -579,6 +601,54 @@ mod tests {
         assert_eq!(template.name, parsed.name);
         assert_eq!(template.title.template, parsed.title.template);
         assert_eq!(template.content.template, parsed.content.template);
+    }
+
+    #[test]
+    fn checked_template_refuses_bad_header_and_excess_expansion() -> Result<()> {
+        let mut template = Template::parse("name='Meeting'\n[frontmatter]\ncount=2")?;
+        template.content.template = "---\ntitle: [\n---\nBody".into();
+        assert!(template.render_checked(&BTreeMap::new()).is_err());
+        template.content.template = "{team}".repeat(100_000);
+        let vars = BTreeMap::from([("team".into(), "x".repeat(4096))]);
+        assert!(template.render_checked(&vars).is_err());
+        template.content.template = "{team} {unknown}".into();
+        let result = template.render_checked(&vars)?;
+        assert!(result.content.contains("count: 2"));
+        assert_eq!(result.missing_variables, ["unknown"]);
+        Ok(())
+    }
+
+    #[test]
+    fn approved_creation_requires_direct_existing_parent_and_never_replaces() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = test_storage(dir.path());
+        let writer = storage.saved_data_writer()?;
+        assert!(writer.create_markdown("team/A.md", "one").is_err());
+        fs::create_dir(dir.path().join("team"))?;
+        writer.create_markdown("team/A.md", "one")?;
+        assert!(writer.create_markdown("team/A.md", "two").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("team", dir.path().join("alias"))?;
+            assert!(writer.create_markdown("alias/B.md", "two").is_err());
+            drop(writer);
+            let store = crate::calendar::store::Store::load(&storage)?;
+            let revision = storage.load_document("team/A.md")?.revision();
+            assert!(
+                store
+                    .link_note(
+                        &storage,
+                        "alias/A.md",
+                        "missing",
+                        Some(&revision),
+                        false,
+                        &false.into()
+                    )
+                    .is_err()
+            );
+        }
+        assert_eq!(fs::read_to_string(dir.path().join("team/A.md"))?, "one");
+        Ok(())
     }
 
     #[test]

@@ -183,7 +183,12 @@ impl SavedDataWriter<'_> {
         self.storage.delete_template_document_locked(baseline)
     }
     pub fn create_document(&self, id: &str, source: &str) -> Result<DocumentSnapshot> {
-        self.storage.create_document_locked(id, source)
+        self.storage.create_document_locked(id, source, false)
+    }
+
+    /// Publish only to a direct, visible Markdown path in an existing folder.
+    pub fn create_markdown(&self, id: &str, source: &str) -> Result<DocumentSnapshot> {
+        self.storage.create_document_locked(id, source, true)
     }
     pub fn save_document(
         &self,
@@ -457,10 +462,15 @@ impl Storage {
     /// Publish a new document without replacing an existing file, even on collision.
     pub fn create_document(&self, id: &str, source: &str) -> Result<DocumentSnapshot> {
         let _guard = self.write_guard()?;
-        self.create_document_locked(id, source)
+        self.create_document_locked(id, source, false)
     }
 
-    fn create_document_locked(&self, id: &str, source: &str) -> Result<DocumentSnapshot> {
+    fn create_document_locked(
+        &self,
+        id: &str,
+        source: &str,
+        direct: bool,
+    ) -> Result<DocumentSnapshot> {
         if source.len() > 16 * 1024 * 1024 {
             return Err(OperationError::new(
                 ErrorCode::InvalidInput,
@@ -468,9 +478,22 @@ impl Storage {
             )
             .into());
         }
-        let path = self.document_path(id)?;
-        let parent = path.parent().context("document has no parent directory")?;
-        fs::create_dir_all(parent).context("failed to create document directory")?;
+        let path = if direct {
+            anyhow::ensure!(
+                id.ends_with(".md") && self.catalog_file_visible(id, false, &[]),
+                OperationError::new(
+                    ErrorCode::InvalidInput,
+                    "Expected a public Markdown destination"
+                )
+            );
+            crate::notes::validate_source(self, source)?;
+            self.direct_note(id)?
+        } else {
+            let path = self.document_path(id)?;
+            let parent = path.parent().context("document has no parent directory")?;
+            fs::create_dir_all(parent).context("failed to create document directory")?;
+            path
+        };
         crate::fsutil::atomic_create(&path, source.as_bytes())?;
         Ok(DocumentSnapshot {
             id: id.to_owned(),

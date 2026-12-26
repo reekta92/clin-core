@@ -49,6 +49,17 @@ records in place. See [editing tests](tests/editing.rs).
 `SearchWorker::standalone` needs no catalog or persisted cache. Match revisions against
 a fresh load before opening the indicated one-based body line.
 
+## Preview and approval
+
+For template creation, load the exact scanned filename including `.toml`,
+check the snapshot revision and use `Template::render_checked` with
+`Storage::folder_template_variables`. Prepare and validate the source once.
+Recheck the profile with `ClinConfig::check_current`, template revision and
+variables before publishing the approved bytes with
+`saved_data_writer()?.create_markdown(id, source)`. This requires an existing
+public parent, forbids aliases and never replaces an existing note.
+Calendar link writes now reject aliases and non-writable or excluded notes.
+
 ## Checks
 
 Run `cargo test --locked`, `cargo clippy --locked --all-targets -- -D warnings` and

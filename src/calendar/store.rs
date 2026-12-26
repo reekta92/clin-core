@@ -719,6 +719,16 @@ impl Store {
                 OperationError::new(ErrorCode::InvalidInput, "Event is pending deletion")
             );
         }
+        let metadata = storage.direct_note(note)?.metadata()?;
+        ensure!(
+            metadata.is_file()
+                && !metadata.permissions().readonly()
+                && storage.catalog_file_visible(note, false, &[]),
+            OperationError::new(
+                ErrorCode::PermissionDenied,
+                "Expected a writable public note"
+            )
+        );
         let baseline = storage.load_document(note)?;
         if let Some(expected) = expected {
             baseline.check_revision(expected)?;

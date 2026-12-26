@@ -33,7 +33,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(super) fn direct_note(&self, id: &str) -> Result<std::path::PathBuf> {
+    pub(crate) fn direct_note(&self, id: &str) -> Result<std::path::PathBuf> {
         let path = self.document_path(id)?;
         ensure!(
             notes::is_note(id) && path == self.notes_dir.canonicalize()?.join(id),
