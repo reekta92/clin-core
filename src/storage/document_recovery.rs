@@ -222,7 +222,7 @@ impl Storage {
                     )
                 ));
             }
-            if std::fs::metadata(self.document_path(baseline.id())?)?
+            if std::fs::metadata(self.move_path(baseline.id())?)?
                 .permissions()
                 .readonly()
             {
@@ -244,7 +244,8 @@ impl Storage {
             let result = if cancelled.load(Ordering::Relaxed) {
                 Err(OperationError::new(ErrorCode::Interrupted, "document edits cancelled").into())
             } else {
-                self.save_document_locked(&before, &source)
+                self.move_path(before.id())
+                    .and_then(|path| self.save_at_locked(path, &before, &source))
             };
             match result {
                 Ok(after) => {
@@ -297,7 +298,9 @@ impl Storage {
     ) -> Result<Vec<DocumentChange>> {
         let mut failures = Vec::new();
         for change in changes.iter().rev() {
-            if let Err(rollback) = self.save_document_locked(&change.after, change.before.source())
+            if let Err(rollback) = self
+                .move_path(change.after.id())
+                .and_then(|path| self.save_at_locked(path, &change.after, change.before.source()))
             {
                 failures.push(format!("{}: {rollback:#}", change.before.id()));
             }

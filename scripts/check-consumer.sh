@@ -5,7 +5,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 cargo tree --locked --target all -e normal,build,dev --prefix none --format '{p}' > "$tmp/tree"
-if grep -E '^(clin-rs|ratatui[^ ]*|crossterm|gpui[^ ]*|clap|graf-rs|pinstar|draw-rs) ' "$tmp/tree"; then
+if grep -E '^(clin-rs|ratatui[^ ]*|crossterm|gpui[^ ]*|clap|graf-rs|pinstar|draw-rs|graf-engine|pinstar-engine|draw-rs-engine) ' "$tmp/tree"; then
   echo 'Unexpected frontend dependency' >&2
   exit 1
 fi

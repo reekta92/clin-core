@@ -663,6 +663,77 @@ mod tests {
     }
 
     #[test]
+    fn visual_publication_is_direct_bounded_and_revision_checked() -> Result<()> {
+        let (root, storage) = vault();
+        let writer = storage.saved_data_writer()?;
+        let new = |id: &str| DocumentSnapshot::new(id.into());
+        for id in [
+            "folder/a.draw",
+            "a.md",
+            ".hidden.canvas",
+            "a.DRAW",
+            "../x.canvas",
+        ] {
+            assert!(writer.publish_visual(&new(id), "{}").is_err());
+        }
+        assert!(!root.path().join("folder").exists());
+        let target = new("a.draw");
+        assert!(
+            writer
+                .publish_visual(&target, &"x".repeat(16 * 1024 * 1024 + 1))
+                .is_err()
+        );
+        let first = writer.publish_visual(&target, "{}")?.snapshot;
+        assert!(writer.publish_visual(&target, "other").is_err());
+        let second = writer.publish_visual(&first, "{}\n")?.snapshot;
+        assert!(writer.publish_visual(&first, "stale").is_err());
+        assert_eq!(
+            storage.load_direct_document("a.draw")?.source(),
+            second.source()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn visual_targets_and_references_cannot_be_redirected() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let (root, storage) = vault();
+        let root = root.path();
+        fs::create_dir(root.join("boards"))?;
+        fs::write(root.join("note.md"), "note")?;
+        let id = "boards/a.canvas";
+        fs::write(root.join(id), "{}")?;
+        let snapshot = storage.load_direct_document(id)?;
+        assert_eq!(
+            storage.canvas_reference(id, "../note.md")?.as_deref(),
+            Some("note.md")
+        );
+        assert_eq!(storage.canvas_reference(id, "missing.md")?, None);
+        symlink(root, root.join("boards/link"))?;
+        for file in [
+            "link/../note.md",
+            "../../note.md",
+            "../.clin/x",
+            "../note.clin",
+            "",
+        ] {
+            assert!(storage.canvas_reference(id, file).is_err(), "{file}");
+        }
+        let writer = storage.saved_data_writer()?;
+        fs::rename(root.join(id), root.join("boards/original"))?;
+        symlink("original", root.join(id))?;
+        assert!(writer.publish_visual(&snapshot, "new").is_err());
+        fs::remove_file(root.join(id))?;
+        fs::rename(root.join("boards/original"), root.join(id))?;
+        fs::rename(root.join("boards"), root.join("other"))?;
+        symlink("other", root.join("boards"))?;
+        assert!(writer.publish_visual(&snapshot, "new").is_err());
+        assert_eq!(fs::read_to_string(root.join(id))?, "{}");
+        Ok(())
+    }
+
+    #[test]
     fn open_existing_does_not_initialize_or_migrate_vault() {
         let root = tempfile::tempdir().unwrap();
         let config = crate::config::ClinConfig::default();

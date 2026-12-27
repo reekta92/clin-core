@@ -69,7 +69,7 @@ impl Storage {
         self.reconcile_edit(baseline, prepared, result)
     }
 
-    fn reconcile_edit(
+    pub(super) fn reconcile_edit(
         &self,
         baseline: &DocumentSnapshot,
         prepared: &str,
@@ -85,7 +85,7 @@ impl Storage {
                     e.code == ErrorCode::PartialCompletion && e.details["published"] == true
                 }) =>
             {
-                let current = match self.load_document(baseline.id()) {
+                let current = match self.load_direct_document(baseline.id()) {
                     Ok(snapshot) => snapshot,
                     Err(_) => return Err(error),
                 };
@@ -93,12 +93,12 @@ impl Storage {
                     current.source() == prepared,
                     OperationError::new(
                         ErrorCode::StaleRevision,
-                        "Note changed after publication; review disk before continuing."
+                        "Document changed after publication; review disk before continuing."
                     )
                 );
                 #[cfg(unix)]
                 if self
-                    .document_path(baseline.id())
+                    .move_path(baseline.id())
                     .and_then(|path| {
                         let parent = path.parent().expect("validated note has a parent");
                         Ok(std::fs::File::open(parent)?.sync_all()?)

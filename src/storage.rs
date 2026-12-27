@@ -6,6 +6,7 @@ mod folders;
 pub mod metadata;
 pub mod public_moves;
 mod rename_links;
+mod visual;
 mod write_guard;
 
 use crate::config::ClinConfig;
